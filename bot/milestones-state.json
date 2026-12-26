@@ -8743,13 +8743,17 @@
       "channelId": "UC9cqZITak5v02ciYEP1Lj-w",
       "milestone": 400000,
       "detectedAt": "2026-12-26T14:05:43.846Z",
-      "status": "queued"
+      "status": "notified",
+      "issue": "https://github.com/xtrapnation/geometry-dash/issues/11",
+      "notifiedAt": "2026-12-26T14:07:52.369Z"
     },
     "UCna4OsyGoTbenqedrhJBZsQ:200000": {
       "channelId": "UCna4OsyGoTbenqedrhJBZsQ",
       "milestone": 200000,
       "detectedAt": "2026-12-26T14:05:43.846Z",
-      "status": "queued"
+      "status": "notified",
+      "issue": "https://github.com/xtrapnation/geometry-dash/issues/12",
+      "notifiedAt": "2026-12-26T14:07:55.468Z"
     }
   },
   "pinged": {
@@ -8759,6 +8763,7 @@
     "UCna4OsyGoTbenqedrhJBZsQ:200000": "2026-12-22T08:10:08.029Z",
     "UC7TsJof2ww6ezO03PjB3r4w:100000": "2026-12-23T14:49:53.979Z",
     "UCEcApBPZq0yYF_vt7UmDtpQ:500000": "2026-12-25T14:43:14.432Z",
-    "UCEJaIRdt_qMNCM008lzXntA:50000": "2026-12-25T14:43:14.432Z"
+    "UCEJaIRdt_qMNCM008lzXntA:50000": "2026-12-25T14:43:14.432Z",
+    "UCXW3TYSLh-0nPJ4Mq-RoNyA:75000": "2026-12-26T14:08:00.391Z"
   }
 }
