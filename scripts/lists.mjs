@@ -3,7 +3,8 @@
 // The pages themselves: scripts/list-pages.mjs and scripts/more-lists.mjs. This file imports nothing, so all can use it.
 
 export const TOP_LIST = 'most-subscribed-geometry-dash-youtubers/', SPANISH_LIST = 'es/youtubers-de-geometry-dash/';
-export const WATCH_LIST = 'geometry-dash-youtubers-to-watch/', RUSSIAN_LIST = 'ru/youtubery-geometry-dash/';
+// (WATCH_LIST: the owner had the Geometry Dash one removed on 29 December 2026; Gorilla Tag still has it)
+export const WATCH_LIST = '', RUSSIAN_LIST = 'ru/youtubery-geometry-dash/';
 export const STOPPED_LIST = 'geometry-dash-youtubers-who-stopped/', SMALL_LIST = 'small-geometry-dash-youtubers/';
 // '' = this game doesn't have that list
 export const GILLA_LIST = '';
