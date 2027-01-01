@@ -105,6 +105,32 @@ function mergeExtras(old, f) {
     cv: [...new Set([...(old?.cv || []), ...cv])].slice(0, 8), lg: old?.lg || clip(val(f.lg), 12), z: old?.z || clip(val(f.z), 40),
   };
 }
+// One person, two visits: ChatGPT and other apps open a link in a small browser of their own, and "Open in browser" loads the
+// page again in the real one. That one has its own storage (so a new visitor id) and doesn't know where the link came from.
+// So it's the same visit when somebody arrives from nowhere, on the page, kind of device, language and time zone of a
+// visit from some other site that ended less than 2 minutes earlier. The same browser within 30 minutes is always one visit.
+// What's left is the second one (the browser they'll come back with), with the start, source and first page of the first.
+//   same: { visit id of the first half: visit id it's counted under }
+function joinHalves(A) {
+  const last = new Map(); let n = 0;
+  for (const [sid, r] of Object.entries(A.raw).sort((a, b) => a[1][1] - b[1][1])) {
+    const x = r[5]; if (!x) continue;
+    const page = x.z && JSON.stringify([x.l, r[3], x.lg, x.z]), own = last.get('v' + r[0]), other = x.r === 'direct' && page && last.get('p' + page);
+    const gap = (o) => r[1] - o[1][1] - o[1][2] * 1000;
+    const from = own && gap(own) < 30 * 60e3 ? own : other && gap(other) < 120e3 ? other : null;
+    if (from) {
+      const [was, o] = from, y = o[5];
+      r[4] = r[0] === o[0] ? r[4] || o[4] : r[4];
+      r[1] = o[1]; r[2] = Math.max(r[2], o[2]);
+      r[5] = { ...x, r: y.r, l: y.l, tb: x.tb | y.tb, co: Math.max(x.co, y.co), se: Math.max(x.se, y.se), cv: [...new Set([...y.cv, ...x.cv])].slice(0, 8) };
+      for (const [k, to] of Object.entries(A.same)) if (to === was) A.same[k] = sid;
+      A.same[was] = sid; delete A.raw[was]; n++;
+    }
+    last.set('v' + r[0], [sid, r]);
+    if (r[5].r !== 'direct' && page) last.set('p' + page, [sid, r]);
+  }
+  return n;
+}
 const TOP = { src: 40, land: 40, tabs: 8, cre: 60, lang: 30, tz: 60 };
 const CUT_TOP = { src: 10, land: 16, tabs: 8, cre: 15, lang: 10, tz: 10 };        // as many as the Visitors window shows
 const MONTH_TOP = { src: 25, land: 40, tabs: 8, cre: 60, lang: 25, tz: 25 };
@@ -300,7 +326,7 @@ async function main() {
     for (const x of doc.fields?.exclude?.arrayValue?.values || []) if (x.stringValue) exclude.add(x.stringValue);
   } else if (cur.status !== 404) throw new Error('read analytics: HTTP ' + cur.status);
   else if (!FIRST_RUN) throw new Error('the saved totals are missing, nothing was changed (FIRST_RUN=1 starts new ones)');
-  for (const k of ['months', 'gone', 'part']) A[k] = A[k] || {};
+  for (const k of ['months', 'gone', 'part', 'same']) A[k] = A[k] || {};
   onePlaceEach(A);
 
   // saves the totals; false (and nothing overwritten) if something else changed them meanwhile
@@ -339,6 +365,8 @@ async function main() {
       const f = d.fields || {};
       const v = val(f.v), s = val(f.s), t = val(f.t), sec = val(f.d);
       if (!v || !s || v in {} || s in {} || typeof t !== 'number' || t > now + 36e5 || t < now - 30 * DAY || exclude.has(v)) continue;      // junk, very old, or the owner
+      const on = Object.hasOwn(A.same, s) && A.raw[A.same[s]];            // the first half of a visit that went on in another browser
+      if (on) { on[2] = Math.max(on[2], Math.min(sec || 0, 6 * 3600)); if (on[5]) on[5] = mergeExtras(on[5], f); continue; }
       const old = A.raw[s];
       if (!old && Date.parse(d.createTime) < readTo) continue;
       A.raw[s] = [v, old ? Math.min(old[1], t) : t, Math.max(old?.[2] || 0, Math.min(sec || 0, 6 * 3600)), !!val(f.m), !!val(f.nw) || !!old?.[4], old?.[5] === 0 ? 0 : mergeExtras(old?.[5], f)];
@@ -355,6 +383,9 @@ async function main() {
   for (const [sid, r] of Object.entries(A.raw)) if (exclude.has(r[0])) { delete A.raw[sid]; dropped++; droppedDays.add(pacificDay(r[1])); }
   for (const v of Object.keys(A.visitors)) if (exclude.has(v)) delete A.visitors[v];
   if (exclude.size) console.log(`Owner: ${exclude.size} browser(s) left out${dropped ? `, ${dropped} earlier visit(s) removed` : ''}.`);
+
+  const halves = joinHalves(A);
+  if (halves) console.log(`${halves} visit(s) that went on in another browser counted once.`);
 
   const settleBefore = pacificDay(now - 3 * DAY);
   // 3. daily totals, rebuilt from the unsettled visits. Days past the 3-day window are final; a late record
@@ -408,6 +439,7 @@ async function main() {
   };
   for (const [sid] of Object.entries(A.raw).filter(([, r]) => pacificDay(r[1]) < settleBefore).sort((a, b) => a[1][1] - b[1][1])) leave(sid);
   for (const day of Object.keys(A.part)) if (day < settleBefore) delete A.part[day];
+  for (const [sid, to] of Object.entries(A.same)) if (!A.raw[to]) delete A.same[sid];
   // forget visitors gone for 180 days, slim older days, and make sure it all fits
   const idle = pacificDay(now - 180 * DAY);
   for (const [v, p] of Object.entries(A.visitors)) if (p[1] < idle) forget(A, v, now);
