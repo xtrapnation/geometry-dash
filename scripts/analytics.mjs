@@ -305,87 +305,27 @@ function fit(A, now, leave) {
   return size;
 }
 
-async function main() {
-  const now = Date.now();
-  const sa = process.env.FIREBASE_SERVICE_ACCOUNT ? JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT) : null;
-  if (!sa && !DRY_RUN) throw new Error('FIREBASE_SERVICE_ACCOUNT is not set');
-  const headers = sa ? { Authorization: 'Bearer ' + (await getAccessToken(sa)) } : {};
+// One visit record into the totals it belongs to
+function readRecord(A, f, made, { now, exclude, readTo }) {
+  const v = val(f.v), s = val(f.s), t = val(f.t), sec = val(f.d);
+  if (!v || !s || v in {} || s in {} || typeof t !== 'number' || t > now + 36e5 || t < now - 30 * DAY || exclude.has(v)) return;      // junk, very old, or the owner
+  const on = Object.hasOwn(A.same, s) && A.raw[A.same[s]];            // the first half of a visit that went on in another browser
+  if (on) { on[2] = Math.max(on[2], Math.min(sec || 0, 6 * 3600)); if (on[5]) on[5] = mergeExtras(on[5], f); return; }
+  const old = A.raw[s];
+  if (!old && made < readTo) return;
+  A.raw[s] = [v, old ? Math.min(old[1], t) : t, Math.max(old?.[2] || 0, Math.min(sec || 0, 6 * 3600)), !!val(f.m), !!val(f.nw) || !!old?.[4], old?.[5] === 0 ? 0 : mergeExtras(old?.[5], f)];
+}
 
-  // 1. the totals so far
-  const cur = await ask(`${ROOT}/tracker/analytics`, { headers });
-  let A = { days: {}, visitors: {}, raw: {} }, updateTime = null, saved = '{}';
-  // the owner's own browsers (field `exclude`, added by the site when the owner signs in): their visits aren't counted
-  const exclude = new Set();
-  if (cur.ok) {
-    const doc = await cur.json();
-    updateTime = doc.updateTime;
-    // totals that can't be read must never be replaced by empty ones: stop before anything is saved or deleted
-    if (!doc.fields?.json?.stringValue && !FIRST_RUN) throw new Error('the saved totals are missing, nothing was changed (FIRST_RUN=1 starts new ones)');
-    saved = doc.fields?.json?.stringValue || '{}';
-    try { A = { ...A, ...JSON.parse(saved) }; } catch (e) { throw new Error('the saved totals are damaged, nothing was changed: ' + e.message); }
-    for (const x of doc.fields?.exclude?.arrayValue?.values || []) if (x.stringValue) exclude.add(x.stringValue);
-  } else if (cur.status !== 404) throw new Error('read analytics: HTTP ' + cur.status);
-  else if (!FIRST_RUN) throw new Error('the saved totals are missing, nothing was changed (FIRST_RUN=1 starts new ones)');
-  for (const k of ['months', 'gone', 'part', 'same']) A[k] = A[k] || {};
-  onePlaceEach(A);
-
-  // saves the totals; false (and nothing overwritten) if something else changed them meanwhile
-  const save = async (json) => {
-    const qs = new URLSearchParams({ 'updateMask.fieldPaths': 'json', 'mask.fieldPaths': 'exclude' });      // (mask: don't send it all back)
-    if (updateTime) qs.append('currentDocument.updateTime', updateTime); else qs.append('currentDocument.exists', 'false');
-    const w = await ask(`${ROOT}/tracker/analytics?${qs}`, { method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: { json: { stringValue: json } } }) });
-    if (w.ok) { updateTime = (await w.json()).updateTime; return true; }
-    const msg = (await w.text()).slice(0, 200);
-    // another run (nightly / every-30-minutes) saved in between: keep the records, the next run counts them
-    if (w.status === 409 || /FAILED_PRECONDITION|ABORTED/.test(msg)) { console.log('Totals changed meanwhile (another run). Nothing deleted; the next run counts these visits.'); return false; }
-    throw new Error('save analytics: HTTP ' + w.status + ' ' + msg);
-  };
-  // The last count is hours ago: GitHub skipped some runs, or saving doesn't work. Try that first, with the totals as they are.
-  // If it fails, the job stops here instead of reading every waiting record again each half hour until the free daily limit is gone.
-  if (!DRY_RUN && now - (Date.parse(A.updatedAt) || 0) > 3 * 36e5 && !(await save(saved))) return;
-
-  // 2. every visit record since the last run. They're only deleted after the save, so when a run is cut off in between, the
-  //    next one finds the same records again. That changes nothing for a visit still in `raw`; one that isn't there any more
-  //    although its record was read before (see readTo) is in the totals already and must not be counted twice.
-  const today = pacificDay(now);
-  const used = A.used?.[0] === today ? A.used[1] : 0;
-  const readTo = A.readTo || (Date.parse(A.updatedAt) || 0) - 36e5;
-  const names = [];
-  let pageToken = '', records = 0, all = false;
-  while (!all && used + records < MAX_A_DAY) {
-    const r = await ask(`${ROOT}/visits?pageSize=300${pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''}`, { headers });
-    if (!r.ok) {
-      if (!records) throw new Error('list visits: HTTP ' + r.status);
-      console.log(`Reading stopped halfway (HTTP ${r.status}). What was read is counted, the rest waits for the next run.`);
-      break;
-    }
-    const j = await r.json();
-    for (const d of j.documents || []) {
-      names.push(d.name); records++;
-      const f = d.fields || {};
-      const v = val(f.v), s = val(f.s), t = val(f.t), sec = val(f.d);
-      if (!v || !s || v in {} || s in {} || typeof t !== 'number' || t > now + 36e5 || t < now - 30 * DAY || exclude.has(v)) continue;      // junk, very old, or the owner
-      const on = Object.hasOwn(A.same, s) && A.raw[A.same[s]];            // the first half of a visit that went on in another browser
-      if (on) { on[2] = Math.max(on[2], Math.min(sec || 0, 6 * 3600)); if (on[5]) on[5] = mergeExtras(on[5], f); continue; }
-      const old = A.raw[s];
-      if (!old && Date.parse(d.createTime) < readTo) continue;
-      A.raw[s] = [v, old ? Math.min(old[1], t) : t, Math.max(old?.[2] || 0, Math.min(sec || 0, 6 * 3600)), !!val(f.m), !!val(f.nw) || !!old?.[4], old?.[5] === 0 ? 0 : mergeExtras(old?.[5], f)];
-    }
-    pageToken = j.nextPageToken || '';
-    all = !pageToken;
-  }
-  A.used = [today, used + records];
-  A.readTo = all ? now - 36e5 : readTo;                // (an hour less in case the clocks differ; a visit only leaves `raw` after days)
-  if (!all && A.used[1] >= MAX_A_DAY) console.log(`${A.used[1]} records read today, the rest waits until tomorrow (the site needs the free daily limit too).`);
-
+// Everything from the visits in `raw` to totals that are ready to be saved. Gives their size.
+function addUp(A, now, exclude, say) {
   // drop the owner's visits counted before they were excluded (days still settling are rebuilt below without them)
   let dropped = 0; const droppedDays = new Set();
   for (const [sid, r] of Object.entries(A.raw)) if (exclude.has(r[0])) { delete A.raw[sid]; dropped++; droppedDays.add(pacificDay(r[1])); }
   for (const v of Object.keys(A.visitors)) if (exclude.has(v)) delete A.visitors[v];
-  if (exclude.size) console.log(`Owner: ${exclude.size} browser(s) left out${dropped ? `, ${dropped} earlier visit(s) removed` : ''}.`);
+  if (exclude.size) say(`Owner: ${exclude.size} browser(s) left out${dropped ? `, ${dropped} earlier visit(s) removed` : ''}.`);
 
   const halves = joinHalves(A);
-  if (halves) console.log(`${halves} visit(s) that went on in another browser counted once.`);
+  if (halves) say(`${halves} visit(s) that went on in another browser counted once.`);
 
   const settleBefore = pacificDay(now - 3 * DAY);
   // 3. daily totals, rebuilt from the unsettled visits. Days past the 3-day window are final; a late record
@@ -446,7 +386,134 @@ async function main() {
   slimByAge(A, now);
   delete A.finalDays;                                  // (from an older version: `updatedAt` says the same)
   A.updatedAt = new Date(now).toISOString();
-  const size = fit(A, now, leave);
+  return fit(A, now, leave);
+}
+
+// Each tracker also has totals of its own, in tracker/analytics-gd, -gt and -tr, in the same form. They hold the visits that
+// came in on a page of that tracker; the ones that start on the front page are only in the totals of everything.
+const GAMES = ['gd', 'gt', 'tr'];
+const gameOf = (l) => (l === 'front page' ? 'front' : /^(gt|tr) /.exec(l || '')?.[1] || 'gd');
+async function loadGame(game, headers, start) {
+  const r = await ask(`${ROOT}/tracker/analytics-${game}`, { headers });
+  if (r.status === 404) return { game, A: start(), version: null };
+  if (!r.ok) throw new Error(`read analytics-${game}: HTTP ${r.status}`);
+  const doc = await r.json(); let A;
+  try { A = JSON.parse(doc.fields.json.stringValue); } catch (e) { throw new Error(`the saved totals of ${game} are damaged, nothing was changed`); }
+  for (const k of ['months', 'gone', 'part', 'same']) A[k] = A[k] || {};
+  onePlaceEach(A);
+  return { game, A, version: doc.updateTime };
+}
+// The first totals of a tracker, out of the ones of all together. The last 3 days are exact (single visits), and so are the
+// days before there was a second tracker. In between only the first pages of a day say how many visits were whose: the rest
+// of those days is shared out by that, and `est` (the first and the last of them) lets the Visitors window say so.
+function startGame(all, game) {
+  const G = { days: {}, visitors: {}, raw: {}, hourly: {}, months: {}, gone: {}, part: {}, same: {}, updatedAt: all.updatedAt, readTo: all.readTo || (Date.parse(all.updatedAt) || 0) - 36e5 };
+  if (!all.updatedAt) return G;
+  const mine = (l) => gameOf(l) === game, single = pacificDay(Date.parse(all.updatedAt) - 3 * DAY), share = {};
+  for (const [sid, r] of Object.entries(all.raw)) if (mine(r[5]?.l)) G.raw[sid] = r;
+  for (const [sid, to] of Object.entries(all.same || {})) if (G.raw[to]) G.same[sid] = to;
+  const parts = (d) => { const n = { gd: 0, gt: 0, tr: 0, front: 0 }; let sum = 0; for (const [l, c] of Object.entries(d.land || {})) { n[gameOf(l)] += c; sum += c; } return sum ? Object.fromEntries(Object.entries(n).map(([k, c]) => [k, c / sum])) : { ...n, gd: 1 }; };
+  const spread = (list, part) => { let sum = 0, out = 0; return list.map((n) => { sum += n * part; const x = Math.round(sum) - out; out += x; return x; }); };      // (whole numbers that still add up)
+  for (const [day, d] of Object.entries(all.days)) {
+    if (day >= single) continue;
+    const p = share[day] = parts(d), part = p[game];
+    if (part === 1) { G.days[day] = structuredClone(d); continue; }
+    if (p.gd === 1) continue;
+    G.est = [G.est && G.est[0] < day ? G.est[0] : day, G.est && G.est[1] > day ? G.est[1] : day];
+    if (!part) continue;
+    const row = emptyDay();
+    for (const k of ['visitors', 'visits', 'newVisitors', 'seconds', 'mobile']) row[k] = Math.round((d[k] || 0) * part);
+    row.hours = spread(d.hours || [], part); row.land = Object.fromEntries(Object.entries(d.land).filter(([l]) => mine(l)));
+    G.days[day] = row;
+  }
+  for (const [h, x] of Object.entries(all.hourly || {})) {
+    const day = pacificDay(Number(h) * 36e5), part = share[day]?.[game]; if (part === 1) G.hourly[h] = x; }
+  // who: somebody with a visit in the last 3 days is known, the others are shared out like the visits of their first day
+  const seen = new Map(); for (const r of Object.values(all.raw)) seen.set(r[0], (seen.get(r[0]) || new Set()).add(gameOf(r[5]?.l)));
+  const byDay = {}; for (const [v, p] of Object.entries(all.visitors)) (byDay[p[0]] = byDay[p[0]] || []).push(v);
+  for (const [day, list] of Object.entries(byDay)) {
+    const p = share[day] || { gd: 1 }, rest = list.sort().filter((v) => { if (p.gd === 1 || !seen.has(v)) return true; if (seen.get(v).has(game)) G.visitors[v] = all.visitors[v]; return false; });
+    let from = 0; for (const g of GAMES) { const to = from + (p[g] || 0); if (g === game) for (const v of rest.slice(Math.round(from * rest.length), Math.round(to * rest.length))) G.visitors[v] = all.visitors[v]; from = to; }
+  }
+  if (Object.keys(all.gone || {}).length && game === 'gd') G.gone = all.gone;
+  return structuredClone(G);
+}
+
+async function main() {
+  const now = Date.now();
+  const sa = process.env.FIREBASE_SERVICE_ACCOUNT ? JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT) : null;
+  if (!sa && !DRY_RUN) throw new Error('FIREBASE_SERVICE_ACCOUNT is not set');
+  const headers = sa ? { Authorization: 'Bearer ' + (await getAccessToken(sa)) } : {};
+
+  // 1. the totals so far
+  const cur = await ask(`${ROOT}/tracker/analytics`, { headers });
+  let A = { days: {}, visitors: {}, raw: {} }, updateTime = null, saved = '{}';
+  // the owner's own browsers (field `exclude`, added by the site when the owner signs in): their visits aren't counted
+  const exclude = new Set();
+  if (cur.ok) {
+    const doc = await cur.json();
+    updateTime = doc.updateTime;
+    // totals that can't be read must never be replaced by empty ones: stop before anything is saved or deleted
+    if (!doc.fields?.json?.stringValue && !FIRST_RUN) throw new Error('the saved totals are missing, nothing was changed (FIRST_RUN=1 starts new ones)');
+    saved = doc.fields?.json?.stringValue || '{}';
+    try { A = { ...A, ...JSON.parse(saved) }; } catch (e) { throw new Error('the saved totals are damaged, nothing was changed: ' + e.message); }
+    for (const x of doc.fields?.exclude?.arrayValue?.values || []) if (x.stringValue) exclude.add(x.stringValue);
+  } else if (cur.status !== 404) throw new Error('read analytics: HTTP ' + cur.status);
+  else if (!FIRST_RUN) throw new Error('the saved totals are missing, nothing was changed (FIRST_RUN=1 starts new ones)');
+  for (const k of ['months', 'gone', 'part', 'same']) A[k] = A[k] || {};
+  onePlaceEach(A);
+
+  // saves the totals; false (and nothing overwritten) if something else changed them meanwhile
+  const save = async (json, doc = 'analytics', version = updateTime) => {
+    const qs = new URLSearchParams({ 'updateMask.fieldPaths': 'json', 'mask.fieldPaths': 'exclude' });      // (mask: don't send it all back)
+    if (version) qs.append('currentDocument.updateTime', version); else qs.append('currentDocument.exists', 'false');
+    const w = await ask(`${ROOT}/tracker/${doc}?${qs}`, { method: 'PATCH', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ fields: { json: { stringValue: json } } }) });
+    if (w.ok) { const at = (await w.json()).updateTime; if (doc === 'analytics') updateTime = at; return true; }
+    const msg = (await w.text()).slice(0, 200);
+    // another run (nightly / every-30-minutes) saved in between: keep the records, the next run counts them
+    if (w.status === 409 || /FAILED_PRECONDITION|ABORTED/.test(msg)) { console.log('Totals changed meanwhile (another run). Nothing deleted; the next run counts these visits.'); return false; }
+    throw new Error('save analytics: HTTP ' + w.status + ' ' + msg);
+  };
+  // The last count is hours ago: GitHub skipped some runs, or saving doesn't work. Try that first, with the totals as they are.
+  // If it fails, the job stops here instead of reading every waiting record again each half hour until the free daily limit is gone.
+  if (!DRY_RUN && now - (Date.parse(A.updatedAt) || 0) > 3 * 36e5 && !(await save(saved))) return;
+
+  // 2. every visit record since the last run. They're only deleted after the save, so when a run is cut off in between, the
+  //    next one finds the same records again. That changes nothing for a visit still in `raw`; one that isn't there any more
+  //    although its record was read before (see readTo) is in the totals already and must not be counted twice.
+  const today = pacificDay(now);
+  const used = A.used?.[0] === today ? A.used[1] : 0;
+  const readTo = A.readTo || (Date.parse(A.updatedAt) || 0) - 36e5;
+  const names = [], news = [];                       // news: [fields, when it was made]
+  let pageToken = '', records = 0, all = false;
+  while (!all && used + records < MAX_A_DAY) {
+    const r = await ask(`${ROOT}/visits?pageSize=300${pageToken ? '&pageToken=' + encodeURIComponent(pageToken) : ''}`, { headers });
+    if (!r.ok) {
+      if (!records) throw new Error('list visits: HTTP ' + r.status);
+      console.log(`Reading stopped halfway (HTTP ${r.status}). What was read is counted, the rest waits for the next run.`);
+      break;
+    }
+    const j = await r.json();
+    for (const d of j.documents || []) {
+      names.push(d.name); records++;
+      news.push([d.fields || {}, Date.parse(d.createTime)]);
+    }
+    pageToken = j.nextPageToken || '';
+    all = !pageToken;
+  }
+  // what came before this count, for a tracker that has no totals of its own yet (see startGame)
+  const games = await Promise.all(GAMES.map((g) => loadGame(g, headers, () => startGame(JSON.parse(saved), g))));
+  for (const [f, made] of news) {
+    const g = gameOf(val(f.l) || A.raw[val(f.s)]?.[5]?.l), G = games.find((x) => x.game === g);      // (the basic record doesn't say where)
+    readRecord(A, f, made, { now, exclude, readTo }); if (G) readRecord(G.A, f, made, { now, exclude, readTo: G.A.readTo });
+  }
+  for (const { A: G } of games) G.readTo = all ? now - 36e5 : G.readTo;
+  A.used = [today, used + records];
+  A.readTo = all ? now - 36e5 : readTo;                // (an hour less in case the clocks differ; a visit only leaves `raw` after days)
+  if (!all && A.used[1] >= MAX_A_DAY) console.log(`${A.used[1]} records read today, the rest waits until tomorrow (the site needs the free daily limit too).`);
+
+  const size = addUp(A, now, exclude, console.log);
+  for (const x of games) x.size = addUp(x.A, now, exclude, () => {});
   const json = JSON.stringify(A);
 
   const today7 = Object.entries(A.days).filter(([d]) => d >= pacificDay(now - 7 * DAY));
@@ -462,10 +529,13 @@ async function main() {
   const srcTxt = Object.entries(src).sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k} ${n}`).join(', ') || 'none yet';
   console.log(`Summary: yesterday (${y}) ${yd.visitors || 0} visitors, ${yd.visits || 0} visits, ${yd.newVisitors || 0} new. `
     + `Last 7 days: ${ids7.size + gone7} different visitors, ${today7.reduce((a, [, d]) => a + d.visits, 0)} visits.`);
+  console.log('Trackers, last 7 days: ' + games.map(({ game, A: G, size: kb }) => `${game} ${Object.entries(G.days).filter(([d]) => d >= wk).reduce((a, [, d]) => a + d.visits, 0)} visits (${Math.round(kb / 1024)} KB)`).join(', '));
   console.log(`Sources, last 7 days (${detailed} visits with detail): ${srcTxt}`);
   if (DRY_RUN) { console.log('DRY_RUN=1 — not saving, not deleting.'); return; }
 
   // 5. save (fails instead of overwriting if something else changed it meanwhile), then delete what was read
+  // (the trackers first: the records are deleted when everything is saved, and reading them again changes nothing)
+  for (const { game, A: G, version } of games) if (!(await save(JSON.stringify(G), `analytics-${game}`, version))) return;
   if (!(await save(json))) return;
   // The site's own records have plain names. Anyone can send one with other characters in its name (? # %), which don't work in
   // an address: those are named in the body of the request instead. Left alone, they'd be read again every half hour, forever.
