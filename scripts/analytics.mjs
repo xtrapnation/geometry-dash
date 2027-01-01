@@ -29,6 +29,8 @@
 // A hard check before every save (fit) keeps it under 900 KB however busy the site gets. Always the oldest first, and only as
 // much as needed: it cuts the lists of days over 60 days old to their top entries (`cut: 1`), stops listing visitors who
 // haven't been here for a month (they're still counted), and so on. The lists of the last 60 days stay complete.
+// Before any of that, a day with far more visits than usual (a viral video, or somebody's script) makes room itself: its visits are
+// counted like all others, but who it was isn't kept. So a flood can't push out what was saved before it.
 // Notes this script keeps for itself in the same place:
 //   months:   { "YYYY-MM": lists }  the complete lists of a month's cut days, until they move into that last row
 //   gone:     { last day here: [visitors with 1, 2–3, 4–9, 10–29, 30+ visits, then under 1 min, 1–5 min, 5–30 min, 30 min–2 h,
@@ -52,6 +54,9 @@ const LIMIT = 900e3;             // bytes. The real limit is 1,048,576 for the w
 const MAX_A_DAY = 15000;         // visit records read per day. The free limits (50,000 reads, 20,000 deletes) are for the whole site
 const FULL_DAYS = 60;            // days that keep their complete lists, however full it gets
 const RANGE_DAYS = 92;           // the Visitors window shows the last 90 days day by day
+const BUSY = 500;                // visits. A day with more than that and more than 3 times a usual day's is a busy one (see fit)
+const MAX_HALVES = 500;          // first halves of visits (see joinHalves) that are remembered when it's full,
+const MAX_FIRSTS = 300;          // and of one single visit (nobody has that many)
 
 // Pacific day and hour of a time, worked out once per hour (writing out dates is slow, and there can be thousands of visits)
 const clock = new Map();
@@ -113,6 +118,8 @@ function mergeExtras(old, f) {
 //   same: { visit id of the first half: visit id it's counted under }
 function joinHalves(A) {
   const last = new Map(); let n = 0;
+  const firsts = new Map(), add = (to, sid) => firsts.set(to, (firsts.get(to) || new Set()).add(sid));       // A.same the other way round: looking through all of it for every visit takes minutes when there are thousands
+  for (const [sid, to] of Object.entries(A.same)) add(to, sid);
   for (const [sid, r] of Object.entries(A.raw).sort((a, b) => a[1][1] - b[1][1])) {
     const x = r[5]; if (!x) continue;
     const page = x.z && JSON.stringify([x.l, r[3], x.lg, x.z]), own = last.get('v' + r[0]), other = x.r === 'direct' && page && last.get('p' + page);
@@ -123,8 +130,10 @@ function joinHalves(A) {
       r[4] = r[0] === o[0] ? r[4] || o[4] : r[4];
       r[1] = o[1]; r[2] = Math.max(r[2], o[2]);
       r[5] = { ...x, r: y.r, l: y.l, tb: x.tb | y.tb, co: Math.max(x.co, y.co), se: Math.max(x.se, y.se), cv: [...new Set([...y.cv, ...x.cv])].slice(0, 8) };
-      for (const [k, to] of Object.entries(A.same)) if (to === was) A.same[k] = sid;
-      A.same[was] = sid; delete A.raw[was]; n++;
+      for (const k of firsts.get(was) || []) if (A.same[k] === was) { A.same[k] = sid; add(sid, k); }
+      A.same[was] = sid; add(sid, was);
+      for (const k of firsts.get(sid)) { if (firsts.get(sid).size <= MAX_FIRSTS) break; firsts.get(sid).delete(k); if (A.same[k] === sid) delete A.same[k]; }
+      delete A.raw[was]; n++;
     }
     last.set('v' + r[0], [sid, r]);
     if (r[5].r !== 'direct' && page) last.set('p' + page, [sid, r]);
@@ -219,6 +228,9 @@ function fit(A, now, leave) {
   const over6h = (r) => r[1] < now - 6 * 36e5;         // a younger visit may still be going on, with more to come
   const dayOver = (r) => over6h(r) && pacificDay(r[1]) < pacificDay(now);      // until then the same visitor may come again, and would be counted twice
   const any = () => true;
+  // a busy day: far more visits than the usual day of the last 3 months had
+  const perDay = Object.entries(A.days).filter(([day]) => day >= pacificDay(now - RANGE_DAYS * DAY)).map(([, d]) => d.visits || 0).sort((a, b) => a - b);
+  const usual = perDay[Math.floor((perDay.length - 1) / 2)] || 0, busy = (day) => A.days[day]?.visits > Math.max(BUSY, 3 * usual), onBusy = (r) => busy(pacificDay(r[1]));
 
   const cut = (over) => {
     let n = 0;
@@ -232,9 +244,9 @@ function fit(A, now, leave) {
     }
     return n;
   };
-  const people = (until) => (over) => {
+  const people = (until, may = any) => (over) => {
     const here = new Set(Object.values(A.raw).map((r) => r[0]));
-    const old = Object.entries(A.visitors).filter(([id, p]) => p[1] < until && !here.has(id))
+    const old = Object.entries(A.visitors).filter(([id, p]) => p[1] < until && !here.has(id) && may(p))
       .sort(([, a], [, b]) => (a[2] > 1) - (b[2] > 1) || (a[1] > b[1]) - (a[1] < b[1]));              // came only once: first
     let n = 0;
     for (const [id, p] of old) { if (over <= 0) break; over -= bytes(id) + bytes(p) + 2; forget(A, id, now); n++; }
@@ -261,7 +273,7 @@ function fit(A, now, leave) {
     }
     return n;
   };
-  const visits = (may, everywhere) => (over) => {
+  const visits = (may, everywhere, dropped = people('9')) => (over) => {
     const who = (r) => pacificDay(r[1]) + r[0], left = {}, leftNew = {};      // visits each visitor still has in `raw` that day
     for (const r of Object.values(A.raw)) { bump(left, who(r)); if (r[4]) bump(leftNew, who(r)); }
     let n = 0;
@@ -274,7 +286,7 @@ function fit(A, now, leave) {
       if (r[4] && !--leftNew[who(r)]) d.newVisitors++;
       leave(sid);
     }
-    people('9')(Infinity);
+    dropped(Infinity);
     return n;
   };
   const hours = (years) => () => {
@@ -282,6 +294,17 @@ function fit(A, now, leave) {
     if (ym) toMonth(A, ym, ['hours']);
     return ym ? 1 : 0;
   };
+  const cutPart = (may) => () => { let n = 0; for (const [day, d] of Object.entries(A.part)) if (may(day)) for (const k of MAPS) if (Object.keys(d[k]).length > TOP[k]) { d[k] = trim(d[k], TOP[k]); n++; } return n; };
+  const halves = () => { const old = Object.keys(A.same).slice(0, -MAX_HALVES); for (const sid of old) delete A.same[sid]; return old.length; };
+  // First what a busy day brought. Its numbers stay right, but somebody who goes on with a visit that was settled early counts twice.
+  const passing = people('9', (p) => busy(p[0]) && busy(p[1]));       // only ever seen on busy days
+  step('first halves of visits forgotten', halves);
+  step('visitors of a busy day are now only counted', passing);
+  step('visits of a busy day: details added to their day', details(onBusy, true));
+  step('lists of a busy day cut to the top ones', cutPart(busy));
+  step('visits of a busy day settled early', visits(onBusy, true, passing));
+  step('lists of a busy day cut to the top ones', cutPart(busy));
+  // then what's old
   step('days over 60 days old: lists cut to the top ones', cut);
   step('months over 5 years old: hours added together', hours(5));
   step('visitors not seen for 30 days are now only counted', people(pacificDay(now - 30 * DAY)));
@@ -295,10 +318,9 @@ function fit(A, now, leave) {
   step('visits still going on: details so far added to their day', details(any));
   // Only a flood of made-up visits gets this far. Up to here the numbers of a day are exact; now a visitor who comes back the
   // same day can be counted twice.
-  const cutPart = () => { let n = 0; for (const d of Object.values(A.part)) for (const k of MAPS) if (Object.keys(d[k]).length > TOP[k]) { d[k] = trim(d[k], TOP[k]); n++; } return n; };
-  step('lists of days still settling cut to the top ones', cutPart);
+  step('lists of days still settling cut to the top ones', cutPart(any));
   step('visits still going on settled early', visits(any));
-  step('lists of days still settling cut to the top ones', cutPart);
+  step('lists of days still settling cut to the top ones', cutPart(any));
   step('months over a year old: hours added together', hours(1));
   step('days without their lists', lists('9'));
   if (size > 1.04e6) throw new Error(`the totals are too big to save (${Math.round(size / 1000)} KB). Nothing was saved or deleted.`);
@@ -307,13 +329,13 @@ function fit(A, now, leave) {
 
 // One visit record into the totals it belongs to
 function readRecord(A, f, made, { now, exclude, readTo }) {
-  const v = val(f.v), s = val(f.s), t = val(f.t), sec = val(f.d);
-  if (!v || !s || v in {} || s in {} || typeof t !== 'number' || t > now + 36e5 || t < now - 30 * DAY || exclude.has(v)) return;      // junk, very old, or the owner
+  const v = val(f.v), s = val(f.s), t = val(f.t), sec = Number.isFinite(val(f.d)) ? val(f.d) : 0;
+  if (!v || !s || v in {} || s in {} || !Number.isFinite(t) || t > now + 36e5 || t < now - 30 * DAY || exclude.has(v)) return;      // junk, very old, or the owner
   const on = Object.hasOwn(A.same, s) && A.raw[A.same[s]];            // the first half of a visit that went on in another browser
-  if (on) { on[2] = Math.max(on[2], Math.min(sec || 0, 6 * 3600)); if (on[5]) on[5] = mergeExtras(on[5], f); return; }
+  if (on) { on[2] = Math.max(on[2], Math.min(sec, 6 * 3600)); if (on[5]) on[5] = mergeExtras(on[5], f); return; }
   const old = A.raw[s];
   if (!old && made < readTo) return;
-  A.raw[s] = [v, old ? Math.min(old[1], t) : t, Math.max(old?.[2] || 0, Math.min(sec || 0, 6 * 3600)), !!val(f.m), !!val(f.nw) || !!old?.[4], old?.[5] === 0 ? 0 : mergeExtras(old?.[5], f)];
+  A.raw[s] = [v, old ? Math.min(old[1], t) : t, Math.max(old?.[2] || 0, Math.min(sec, 6 * 3600)), !!val(f.m), !!val(f.nw) || !!old?.[4], old?.[5] === 0 ? 0 : mergeExtras(old?.[5], f)];
 }
 
 // Everything from the visits in `raw` to totals that are ready to be saved. Gives their size.

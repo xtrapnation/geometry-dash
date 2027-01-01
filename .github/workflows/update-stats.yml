@@ -166,7 +166,8 @@ jobs:
       - name: Install milestone card dependencies
         if: steps.milestones.outcome == 'success'
         continue-on-error: true
-        run: npm ci --no-audit --no-fund --prefix scripts/milestones
+        # (--ignore-scripts: nothing in a package may run by itself here. The picture library comes ready made and needs none of that.)
+        run: npm ci --ignore-scripts --no-audit --no-fund --prefix scripts/milestones
 
       # One issue per new milestone (card image + caption), which notifies you by email / the GitHub app,
       # plus a pinned "Upcoming milestones" issue rewritten every night (pings you when someone is within 3 days).
